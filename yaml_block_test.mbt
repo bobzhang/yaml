@@ -421,3 +421,239 @@ test "parse anchored nested values" {
     ]),
   )
 }
+
+///|
+test "parse compact block map with nested map value" {
+  let no_sibling =
+    #|items:
+    #|  - default:
+    #|      negative: []
+    #|      positive: []
+    #|
+  assert_eq(
+    @yaml.parse_yaml(no_sibling),
+    @yaml.Yaml::Map([
+      (
+        @yaml.Yaml::String("items"),
+        @yaml.Yaml::Seq([
+          @yaml.Yaml::Map([
+            (
+              @yaml.Yaml::String("default"),
+              @yaml.Yaml::Map([
+                (@yaml.Yaml::String("negative"), @yaml.Yaml::Seq([])),
+                (@yaml.Yaml::String("positive"), @yaml.Yaml::Seq([])),
+              ]),
+            ),
+          ]),
+        ]),
+      ),
+    ]),
+  )
+  let with_sibling =
+    #|items:
+    #|  - default:
+    #|      negative: []
+    #|      positive: []
+    #|    type: object
+    #|
+  assert_eq(
+    @yaml.parse_yaml(with_sibling),
+    @yaml.Yaml::Map([
+      (
+        @yaml.Yaml::String("items"),
+        @yaml.Yaml::Seq([
+          @yaml.Yaml::Map([
+            (
+              @yaml.Yaml::String("default"),
+              @yaml.Yaml::Map([
+                (@yaml.Yaml::String("negative"), @yaml.Yaml::Seq([])),
+                (@yaml.Yaml::String("positive"), @yaml.Yaml::Seq([])),
+              ]),
+            ),
+            (@yaml.Yaml::String("type"), @yaml.Yaml::String("object")),
+          ]),
+        ]),
+      ),
+    ]),
+  )
+}
+
+///|
+test "parse compact block collections with extra spaces after indicator" {
+  let seq_map =
+    #|-   a:
+    #|      nested: 1
+    #|    b: 2
+    #|
+  assert_eq(
+    @yaml.parse_yaml(seq_map),
+    @yaml.Yaml::Seq([
+      @yaml.Yaml::Map([
+        (
+          @yaml.Yaml::String("a"),
+          @yaml.Yaml::Map([(@yaml.Yaml::String("nested"), @yaml.Yaml::Int(1))]),
+        ),
+        (@yaml.Yaml::String("b"), @yaml.Yaml::Int(2)),
+      ]),
+    ]),
+  )
+  let explicit_key_map =
+    #|?   a:
+    #|      nested: 1
+    #|    b: 2
+    #|: value
+    #|
+  assert_eq(
+    @yaml.parse_yaml(explicit_key_map),
+    @yaml.Yaml::Map([
+      (
+        @yaml.Yaml::Map([
+          (
+            @yaml.Yaml::String("a"),
+            @yaml.Yaml::Map([(@yaml.Yaml::String("nested"), @yaml.Yaml::Int(1))]),
+          ),
+          (@yaml.Yaml::String("b"), @yaml.Yaml::Int(2)),
+        ]),
+        @yaml.Yaml::String("value"),
+      ),
+    ]),
+  )
+  let explicit_value_map =
+    #|? key
+    #|:   a:
+    #|      nested: 1
+    #|    b: 2
+    #|
+  assert_eq(
+    @yaml.parse_yaml(explicit_value_map),
+    @yaml.Yaml::Map([
+      (
+        @yaml.Yaml::String("key"),
+        @yaml.Yaml::Map([
+          (
+            @yaml.Yaml::String("a"),
+            @yaml.Yaml::Map([(@yaml.Yaml::String("nested"), @yaml.Yaml::Int(1))]),
+          ),
+          (@yaml.Yaml::String("b"), @yaml.Yaml::Int(2)),
+        ]),
+      ),
+    ]),
+  )
+  let explicit_key_seq =
+    #|?   - a
+    #|    - b
+    #|: value
+    #|
+  assert_eq(
+    @yaml.parse_yaml(explicit_key_seq),
+    @yaml.Yaml::Map([
+      (
+        @yaml.Yaml::Seq([@yaml.Yaml::String("a"), @yaml.Yaml::String("b")]),
+        @yaml.Yaml::String("value"),
+      ),
+    ]),
+  )
+}
+
+///|
+test "parse compact block sequence with nested sequence and sibling" {
+  let input =
+    #|- -
+    #|    - x
+    #|  - y
+    #|
+  assert_eq(
+    @yaml.parse_yaml(input),
+    @yaml.Yaml::Seq([
+      @yaml.Yaml::Seq([
+        @yaml.Yaml::Seq([@yaml.Yaml::String("x")]),
+        @yaml.Yaml::String("y"),
+      ]),
+    ]),
+  )
+}
+
+///|
+test "reject over-indented sibling in compact block map" {
+  let input =
+    #|- a: 1
+    #|    b: 2
+    #|
+  let result : Result[@yaml.Yaml, @yaml.ParseError] = Ok(
+    @yaml.parse_yaml(input),
+  ) catch {
+    err => Err(err)
+  }
+  guard result is Err(_) else {
+    fail("expected parse error for over-indented sibling in compact map")
+  }
+}
+
+///|
+test "reject tab before compact block map and continuation after inline comment" {
+  let tab_input = "-\ta: 1\n  b: 2\n"
+  let tab_result : Result[@yaml.Yaml, @yaml.ParseError] = Ok(
+    @yaml.parse_yaml(tab_input),
+  ) catch {
+    err => Err(err)
+  }
+  guard tab_result is Err(@yaml.ParseError::InvalidIndent(_)) else {
+    fail("expected invalid indent error for tab before compact map")
+  }
+  let comment_input =
+    #|- a: hello # comment
+    #|    world
+    #|  b: 2
+    #|
+  let comment_result : Result[@yaml.Yaml, @yaml.ParseError] = Ok(
+    @yaml.parse_yaml(comment_input),
+  ) catch {
+    err => Err(err)
+  }
+  guard comment_result is Err(_) else {
+    fail("expected parse error for continuation after inline comment")
+  }
+}
+
+///|
+test "parse large sequence of compact block maps" {
+  let sb = StringBuilder()
+  sb.write_string("items:\n")
+  let count = 1000
+  for i in 0..<count {
+    sb.write_string("  - nested:\n")
+    sb.write_string("      index: ")
+    sb.write_string(i.to_string())
+    sb.write_string("\n")
+    sb.write_string("    flag: true\n")
+  }
+  let parsed = @yaml.parse_yaml(sb.to_string())
+  match parsed {
+    @yaml.Yaml::Map([(@yaml.Yaml::String("items"), @yaml.Yaml::Seq(items))]) => {
+      assert_eq(items.length(), count)
+      assert_eq(
+        items[0],
+        @yaml.Yaml::Map([
+          (
+            @yaml.Yaml::String("nested"),
+            @yaml.Yaml::Map([(@yaml.Yaml::String("index"), @yaml.Yaml::Int(0))]),
+          ),
+          (@yaml.Yaml::String("flag"), @yaml.Yaml::Bool(true)),
+        ]),
+      )
+      assert_eq(
+        items[count - 1],
+        @yaml.Yaml::Map([
+          (
+            @yaml.Yaml::String("nested"),
+            @yaml.Yaml::Map([
+              (@yaml.Yaml::String("index"), @yaml.Yaml::Int(count - 1)),
+            ]),
+          ),
+          (@yaml.Yaml::String("flag"), @yaml.Yaml::Bool(true)),
+        ]),
+      )
+    }
+    _ => fail("expected top-level items sequence")
+  }
+}
