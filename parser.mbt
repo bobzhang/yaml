@@ -30,7 +30,7 @@ fn parse_document(input : String) -> Yaml raise ParseError {
     return Yaml::Null
   }
   if is_flow_document(content) {
-    let scanner = Scanner::new(content)
+    let scanner = Scanner(content)
     scanner.skip_ws_and_comments()
     let value = parse_flow_node(ctx, scanner)
     scanner.skip_ws_and_comments()
@@ -52,7 +52,7 @@ fn parse_document_raw(input : String) -> Yaml raise ParseError {
     return Yaml::Null
   }
   if is_flow_document(content) {
-    let scanner = Scanner::new(content)
+    let scanner = Scanner(content)
     scanner.skip_ws_and_comments()
     let value = parse_flow_node(ctx, scanner)
     scanner.skip_ws_and_comments()
@@ -80,11 +80,7 @@ fn extract_directives(
   input : String,
   coerce_binary : Bool,
 ) -> (TagContext, String) raise ParseError {
-  let ctx = if coerce_binary {
-    TagContext::new()
-  } else {
-    TagContext::new_raw()
-  }
+  let ctx = if coerce_binary { TagContext() } else { TagContext::new_raw() }
   let normalized = input
     .replace_all(old="\r\n", new="\n")
     .replace_all(old="\r", new="\n")

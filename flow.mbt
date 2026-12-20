@@ -57,7 +57,7 @@ fn parse_flow_value_from_string(
   ctx : TagContext,
   text : String,
 ) -> Yaml raise ParseError {
-  let scanner = Scanner::new(text)
+  let scanner = Scanner(text)
   scanner.skip_ws_and_comments()
   let value = parse_flow_value(ctx, scanner)
   scanner.skip_ws_and_comments()

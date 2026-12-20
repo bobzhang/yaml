@@ -241,7 +241,7 @@ fn fold_quoted_lines(lines : Array[String]) -> String {
 
 ///|
 fn unescape_double_quoted(text : String) -> String raise ParseError {
-  let scanner = Scanner::new(text)
+  let scanner = Scanner(text)
   let sb = StringBuilder()
   while scanner.peek() is Some(c) {
     if c is '\\' {

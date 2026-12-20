@@ -7,7 +7,7 @@ priv struct Scanner {
 }
 
 ///|
-fn Scanner::new(input : String) -> Scanner {
+fn Scanner::Scanner(input : String) -> Scanner {
   { input, pos: 0, line: 1, column: 1, }
 }
 
