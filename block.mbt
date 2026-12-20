@@ -38,53 +38,81 @@ fn drop_first_char(text : String) -> String {
 }
 
 ///|
-fn make_virtual_line(number : Int32, indent : Int32, content : String) -> Line {
+fn make_virtual_line(saved : Line, indent : Int32, content : String) -> Line {
   let sb = StringBuilder()
   for _ in 0..<indent {
     sb.write_char(' ')
   }
-  sb.write_string(content)
-  { number, indent, has_tab_indent: false, raw: sb.to_string(), content, }
+  let raw_tail = if saved.raw.length() >= indent {
+    let candidate = saved.raw.clamped_view(start=indent).to_owned()
+    if strip_inline_comment(candidate).trim_end().to_owned() == content {
+      candidate
+    } else {
+      content
+    }
+  } else {
+    content
+  }
+  sb.write_string(raw_tail)
+  {
+    number: saved.number,
+    indent,
+    has_tab_indent: false,
+    raw: sb.to_string(),
+    content,
+  }
 }
 
 ///|
-fn inline_virtual_indent_seq(
-  lines : Array[Line],
-  line_index : Int32,
+fn inline_compact_indent(
   parent_indent : Int32,
-  default_indent : Int32,
+  after_indicator : String,
 ) -> Int32 {
-  let next_index = next_non_empty(lines, line_index + 1)
-  if next_index < lines.length() {
-    let next_line = lines[next_index]
-    let next_indent = block_indent(next_line)
-    if next_indent > parent_indent &&
-      next_indent > default_indent &&
-      is_seq_line(next_line, next_indent) {
-      return next_indent
+  let mut spaces = 0
+  for c in after_indicator {
+    if c is ' ' {
+      spaces = spaces + 1
+    } else {
+      break
     }
   }
-  default_indent
+  if spaces > 0 {
+    parent_indent + 1 + spaces
+  } else {
+    parent_indent + 2
+  }
 }
 
 ///|
-fn inline_virtual_indent_map(
+fn parse_virtual_block_seq(
+  ctx : TagContext,
   lines : Array[Line],
-  line_index : Int32,
-  parent_indent : Int32,
-  default_indent : Int32,
-) -> Int32 {
-  let next_index = next_non_empty(lines, line_index + 1)
-  if next_index < lines.length() {
-    let next_line = lines[next_index]
-    let next_indent = block_indent(next_line)
-    if next_indent > parent_indent &&
-      next_indent > default_indent &&
-      is_map_line(next_line, next_indent) {
-      return next_indent
-    }
+  index : Int32,
+  virtual_indent : Int32,
+  content : String,
+) -> (Yaml, Int32) raise ParseError {
+  let saved = lines[index]
+  lines[index] = make_virtual_line(saved, virtual_indent, content)
+  defer {
+    lines[index] = saved
   }
-  default_indent
+  parse_block_seq(ctx, lines, index, virtual_indent)
+}
+
+///|
+fn parse_virtual_block_map(
+  ctx : TagContext,
+  lines : Array[Line],
+  index : Int32,
+  virtual_indent : Int32,
+  content : String,
+) -> (Yaml, Int32) raise ParseError {
+  let saved = lines[index]
+  lines[index] = make_virtual_line(saved, virtual_indent, content)
+  defer {
+    lines[index] = saved
+  }
+  parse_block_map(ctx, lines, index, virtual_indent)
 }
 
 ///|
@@ -204,7 +232,9 @@ fn parse_block_seq(
     if line_indent != indent || !is_seq_line(line, indent) {
       break
     }
-    let (sep_has_tab, rest) = split_indicator_rest(line_content, '-')
+    let (sep_has_tab, rest_offset, rest) = split_indicator_rest_with_offset(
+      line_content, '-',
+    )
     if sep_has_tab && starts_with_block_indicator(rest) {
       raise ParseError::InvalidIndent(pos={
         line: line.number,
@@ -253,48 +283,26 @@ fn parse_block_seq(
               }
             }
             None =>
-              if rest is "-" || rest.has_prefix("- ") {
-                let virtual_indent = inline_virtual_indent_seq(
-                  lines,
-                  i,
-                  indent,
-                  indent + 2,
-                )
-                let virtual_line = make_virtual_line(
-                  line.number,
-                  virtual_indent,
-                  rest,
-                )
-                let temp : Array[Line] = [virtual_line]
-                for j in (i + 1)..<lines.length() {
-                  temp.push(lines[j])
-                }
-                let (value, next) = parse_block_seq(
-                  ctx, temp, 0, virtual_indent,
+              if rest is "-" || rest.has_prefix("- ") || rest.has_prefix("-\t") {
+                let virtual_indent = indent + rest_offset
+                let (value, next) = parse_virtual_block_seq(
+                  ctx, lines, i, virtual_indent, rest,
                 )
                 items.push(value)
-                i = i + next
+                i = next
               } else if split_key_value_opt(rest) is Some(_) {
-                let virtual_indent = inline_virtual_indent_map(
-                  lines,
-                  i,
-                  indent,
-                  indent + 2,
-                )
-                let virtual_line = make_virtual_line(
-                  line.number,
-                  virtual_indent,
-                  rest,
-                )
-                let temp : Array[Line] = [virtual_line]
-                for j in (i + 1)..<lines.length() {
-                  temp.push(lines[j])
+                if sep_has_tab {
+                  raise ParseError::InvalidIndent(pos={
+                    line: line.number,
+                    column: line.indent + 1,
+                  })
                 }
-                let (value, next) = parse_block_map(
-                  ctx, temp, 0, virtual_indent,
+                let virtual_indent = indent + rest_offset
+                let (value, next) = parse_virtual_block_map(
+                  ctx, lines, i, virtual_indent, rest,
                 )
                 items.push(value)
-                i = i + next
+                i = next
               } else {
                 let (value, next) = parse_value_from_text(
                   ctx, lines, i, indent, rest, false,
@@ -621,43 +629,17 @@ fn parse_value_from_text(
     if trimmed_value is "-" ||
       trimmed_value.has_prefix("- ") ||
       trimmed_value.has_prefix("-\t") {
-      let virtual_indent = inline_virtual_indent_seq(
-        lines,
-        line_index,
-        indent,
-        indent + 2,
+      let virtual_indent = inline_compact_indent(indent, value_text)
+      return parse_virtual_block_seq(
+        ctx, lines, line_index, virtual_indent, trimmed_value,
       )
-      let virtual_line = make_virtual_line(
-        lines[line_index].number,
-        virtual_indent,
-        trimmed_value,
-      )
-      let temp : Array[Line] = [virtual_line]
-      for i in (line_index + 1)..<lines.length() {
-        temp.push(lines[i])
-      }
-      let (value, next) = parse_block_seq(ctx, temp, 0, virtual_indent)
-      return (value, line_index + next)
     }
     if is_plain_scalar_start(trimmed_value) &&
       split_key_value_opt(trimmed_value) is Some(_) {
-      let virtual_indent = inline_virtual_indent_map(
-        lines,
-        line_index,
-        indent,
-        indent + 2,
+      let virtual_indent = inline_compact_indent(indent, value_text)
+      return parse_virtual_block_map(
+        ctx, lines, line_index, virtual_indent, trimmed_value,
       )
-      let virtual_line = make_virtual_line(
-        lines[line_index].number,
-        virtual_indent,
-        trimmed_value,
-      )
-      let temp : Array[Line] = [virtual_line]
-      for i in (line_index + 1)..<lines.length() {
-        temp.push(lines[i])
-      }
-      let (value, next) = parse_block_map(ctx, temp, 0, virtual_indent)
-      return (value, line_index + next)
     }
     if raw_trimmed.has_prefix("\"") && !is_terminated_double(raw_trimmed) {
       let (combined, next) = collect_quoted_multiline(
@@ -1108,7 +1090,8 @@ fn parse_explicit_entry(
   indent : Int32,
 ) -> ((Yaml, Yaml), Int32) raise ParseError {
   let line = lines[index]
-  let rest = drop_first_char(block_content(line)).trim_start().to_owned()
+  let after_indicator = drop_first_char(block_content(line))
+  let rest = after_indicator.trim_start().to_owned()
   if rest is "" {
     let next_index = next_non_empty(lines, index + 1)
     if next_index >= lines.length() || lines[next_index].indent < indent {
@@ -1152,25 +1135,10 @@ fn parse_explicit_entry(
       None =>
         match split_key_value_opt(rest) {
           Some(_) => {
-            let virtual_indent = inline_virtual_indent_map(
-              lines,
-              index,
-              indent,
-              indent + 2,
+            let virtual_indent = inline_compact_indent(indent, after_indicator)
+            let (key, next_index) = parse_virtual_block_map(
+              ctx, lines, index, virtual_indent, rest,
             )
-            let virtual_line = make_virtual_line(
-              line.number,
-              virtual_indent,
-              rest,
-            )
-            let temp : Array[Line] = [virtual_line]
-            for i in (index + 1)..<lines.length() {
-              temp.push(lines[i])
-            }
-            let (key, next_after_key) = parse_block_map(
-              ctx, temp, 0, virtual_indent,
-            )
-            let next_index = index + next_after_key
             let value_line = next_non_empty(lines, next_index)
             if value_line < lines.length() &&
               is_value_line(lines[value_line], indent) {
@@ -1185,7 +1153,7 @@ fn parse_explicit_entry(
           }
           None => {
             let (key, next_after_key) = parse_value_from_text(
-              ctx, lines, index, indent, rest, false,
+              ctx, lines, index, indent, after_indicator, false,
             )
             let value_line = next_non_empty(lines, next_after_key)
             if value_line < lines.length() &&
@@ -1741,9 +1709,18 @@ fn is_value_line_after(
 
 ///|
 fn split_indicator_rest(content : String, indicator : Char) -> (Bool, String) {
+  let (has_tab, _, rest) = split_indicator_rest_with_offset(content, indicator)
+  (has_tab, rest)
+}
+
+///|
+fn split_indicator_rest_with_offset(
+  content : String,
+  indicator : Char,
+) -> (Bool, Int32, String) {
   let chars = content.to_array()
   if chars.length() == 0 || chars[0] != indicator {
-    return (false, content)
+    return (false, 0, content)
   }
   let mut i = 1
   let mut has_tab = false
@@ -1757,7 +1734,7 @@ fn split_indicator_rest(content : String, indicator : Char) -> (Bool, String) {
   for j in i..<chars.length() {
     sb.write_char(chars[j])
   }
-  (has_tab, sb.to_string())
+  (has_tab, i, sb.to_string())
 }
 
 ///|
