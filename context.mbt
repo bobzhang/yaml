@@ -6,7 +6,7 @@ priv struct TagContext {
 }
 
 ///|
-fn TagContext::new() -> TagContext {
+fn TagContext::TagContext() -> TagContext {
   let handles : Map[String, String] = Map([])
   handles["!!"] = "tag:yaml.org,2002:"
   handles["!"] = "!"

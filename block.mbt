@@ -393,7 +393,7 @@ fn parse_inline_value(ctx : TagContext, text : String) -> Yaml raise ParseError 
   if trimmed is "" {
     return Yaml::Null
   }
-  let scanner = Scanner::new(trimmed)
+  let scanner = Scanner(trimmed)
   scanner.skip_ws_and_comments()
   match parse_alias(scanner) {
     Some(name) => Yaml::Alias(name)
@@ -453,7 +453,7 @@ fn parse_inline_node_multiline(
   if trimmed is "" {
     return (Yaml::Null, line_index + 1)
   }
-  let scanner = Scanner::new(trimmed)
+  let scanner = Scanner(trimmed)
   scanner.skip_ws_and_comments()
   match parse_alias(scanner) {
     Some(name) => (Yaml::Alias(name), line_index + 1)
@@ -712,7 +712,7 @@ fn try_parse_props_only(
   indent : Int32,
   allow_same_indent_props : Bool,
 ) -> (Yaml, Int32)? raise ParseError {
-  let scanner = Scanner::new(text)
+  let scanner = Scanner(text)
   scanner.skip_ws_and_comments()
   if parse_alias(scanner) is Some(_) {
     return None
@@ -767,7 +767,7 @@ fn parse_props_only(
   ctx : TagContext,
   text : String,
 ) -> (String?, String?)? raise ParseError {
-  let scanner = Scanner::new(text)
+  let scanner = Scanner(text)
   scanner.skip_ws_and_comments()
   if parse_alias(scanner) is Some(_) {
     return None
@@ -793,7 +793,7 @@ fn try_parse_quoted_props(
   lines : Array[Line],
   line_index : Int32,
 ) -> (Yaml, Int32)? raise ParseError {
-  let scanner = Scanner::new(text)
+  let scanner = Scanner(text)
   scanner.skip_ws_and_comments()
   if parse_alias(scanner) is Some(_) {
     return None
@@ -837,7 +837,7 @@ fn try_parse_flow_multiline(
   lines : Array[Line],
   line_index : Int32,
 ) -> (Yaml, Int32)? raise ParseError {
-  let scanner = Scanner::new(text)
+  let scanner = Scanner(text)
   scanner.skip_ws_and_comments()
   if parse_alias(scanner) is Some(_) {
     return None
@@ -1388,7 +1388,7 @@ fn try_parse_block_scalar(
   index : Int32,
   parent_indent : Int32,
 ) -> (Yaml, Int32)? raise ParseError {
-  let scanner = Scanner::new(rest)
+  let scanner = Scanner(rest)
   scanner.skip_ws_and_comments()
   if parse_alias(scanner) is Some(_) {
     return None
