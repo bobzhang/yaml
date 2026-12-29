@@ -37,4 +37,4 @@ jobs:
       - name: Run pinned YAML conformance corpus
         run: |
           moon build --target native
-          python3 scripts/run_yaml_suite.py
+          moon run --target native scripts/run_yaml_suite.mbtx
