@@ -71,7 +71,7 @@ CI also runs the YAML test suite at pinned commit
 git clone https://github.com/yaml/yaml-test-suite.git yaml-test-suite-data
 git -C yaml-test-suite-data checkout 6ad3d2c62885d82fc349026c136ef560838fdf3d
 moon build --target native
-python3 scripts/run_yaml_suite.py
+moon run --target native scripts/run_yaml_suite.mbtx
 ```
 
 The first release passes 59 module tests on each backend and all 402 cases

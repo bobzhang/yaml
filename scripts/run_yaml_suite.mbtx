@@ -1,0 +1,943 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/bigint",
+  "moonbitlang/core/encoding/base64",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/path",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+const FLOAT_EPS : Double = 1.0e-6
+
+///|
+priv enum Event {
+  Open(String, Array[String])
+  Close(String)
+  Scalar(String?, String?, Char, String)
+  Alias(String)
+}
+
+///|
+priv struct Frame {
+  is_seq : Bool
+  items : Array[Json]
+  mut pending : Json?
+  anchor : String?
+  tag : String?
+}
+
+///|
+fn join_path(base : String, part : String) -> String {
+  (@path.Path(base) / @path.Path(part)).to_string()
+}
+
+///|
+async fn is_dir(path : String) -> Bool {
+  if !@fs.exists(path) {
+    return false
+  }
+  (@fs.kind(path) catch { _ => return false }) is Directory
+}
+
+///|
+async fn find_repo_root() -> String {
+  let cwd = @env.current_dir().unwrap_or(".")
+  let mut dir = @path.Path(cwd)
+  for _ in 0..<8 {
+    let candidate = dir.to_string()
+    if @fs.exists(join_path(candidate, "yaml-test-suite-data")) ||
+      @fs.exists(join_path(candidate, "moon.mod")) {
+      return candidate
+    }
+    let parent = dir.dirname()
+    if parent == dir {
+      break
+    }
+    dir = parent
+  }
+  cwd
+}
+
+///|
+async fn find_runner(repo_root : String) -> String? {
+  match @env.get_env_var("YAML_SUITE_RUNNER") {
+    Some(env_runner) if !env_runner.is_empty() && @fs.exists(env_runner) =>
+      return Some(env_runner)
+    _ => ()
+  }
+  let candidates = [
+    join_path(
+      repo_root, "_build/native/debug/build/cmd/yamlsuite/yamlsuite.exe",
+    ),
+    join_path(
+      repo_root, "_build/native/release/build/cmd/yamlsuite/yamlsuite.exe",
+    ),
+    join_path(repo_root, "target/native/debug/cmd/yamlsuite/yamlsuite"),
+    join_path(repo_root, "target/native/release/cmd/yamlsuite/yamlsuite"),
+    join_path(
+      repo_root, "target/native/release/build/cmd/yamlsuite/yamlsuite.exe",
+    ),
+  ]
+  for path in candidates {
+    if @fs.exists(path) {
+      return Some(path)
+    }
+  }
+  None
+}
+
+///|
+async fn run_cli(
+  repo_root : String,
+  runner : String?,
+  mode : String,
+  data : Bytes,
+) -> (Int32, String) {
+  let payload = @base64.encode(data[:])
+  let (prog, args) = match runner {
+    Some(path) => (path, [mode, payload])
+    None => ("moon", ["run", "cmd/yamlsuite", "--", mode, payload])
+  }
+  let res = @process.run(
+    prog,
+    args,
+    cwd=repo_root,
+    stdout=Collect,
+    stderr=Collect,
+    accepted_exit_code=_ => true,
+  )
+  let out = res.stdout_text() catch { _ => "" }
+  (res.exit_code, out)
+}
+
+///|
+fn parse_hex_chars(chars : Array[Char], start : Int32, count : Int32) -> Char? {
+  let mut code : Int32 = 0
+  for i in 0..<count {
+    let c = chars[start + i]
+    let digit : Int32 = if c >= '0' && c <= '9' {
+      c.to_int() - '0'.to_int()
+    } else if c >= 'a' && c <= 'f' {
+      c.to_int() - 'a'.to_int() + 10
+    } else if c >= 'A' && c <= 'F' {
+      c.to_int() - 'A'.to_int() + 10
+    } else {
+      return None
+    }
+    code = code * 16 + digit
+  }
+  code.to_char()
+}
+
+///|
+fn unescape_event_value(text : String) -> String {
+  let replaced = text
+    .replace_all(old="<SPC>", new=" ")
+    .replace_all(old="<TAB>", new="\t")
+  let chars = replaced.iter().collect()
+  let n = chars.length()
+  let out = StringBuilder()
+  let mut i = 0
+  while i < n {
+    let c = chars[i]
+    if c != '\\' {
+      out.write_char(c)
+      i += 1
+      continue
+    }
+    i += 1
+    if i >= n {
+      out.write_char('\\')
+      break
+    }
+    let esc = chars[i]
+    i += 1
+    match esc {
+      'n' => out.write_char('\n')
+      'r' => out.write_char('\r')
+      't' => out.write_char('\t')
+      'b' => out.write_char('\b')
+      'f' => out.write_char('\u{0c}')
+      '0' => out.write_char('\u{00}')
+      '\\' => out.write_char('\\')
+      '"' => out.write_char('"')
+      '\'' => out.write_char('\'')
+      'x' if i + 1 < n =>
+        match parse_hex_chars(chars, i, 2) {
+          Some(ch) => {
+            out.write_char(ch)
+            i += 2
+          }
+          None => out.write_char(esc)
+        }
+      'u' if i + 3 < n =>
+        match parse_hex_chars(chars, i, 4) {
+          Some(ch) => {
+            out.write_char(ch)
+            i += 4
+          }
+          None => out.write_char(esc)
+        }
+      'U' if i + 7 < n =>
+        match parse_hex_chars(chars, i, 8) {
+          Some(ch) => {
+            out.write_char(ch)
+            i += 8
+          }
+          None => out.write_char(esc)
+        }
+      _ => out.write_char(esc)
+    }
+  }
+  out.to_string()
+}
+
+///|
+fn tree_obj(kind : String, fields : Array[(String, Json)]) -> Json {
+  let obj : Map[String, Json] = Map([])
+  obj["type"] = Json::string(kind)
+  for pair in fields {
+    let (key, value) = pair
+    obj[key] = value
+  }
+  Json::object(obj)
+}
+
+///|
+fn null_node() -> Json {
+  tree_obj("Null", [])
+}
+
+///|
+fn bool_node(value : Bool) -> Json {
+  tree_obj("Bool", [("value", Json::boolean(value))])
+}
+
+///|
+fn int_node(value : String) -> Json {
+  tree_obj("Int", [("value", Json::string(value))])
+}
+
+///|
+fn float_node(value : Double) -> Json {
+  if value.is_nan() {
+    tree_obj("Float", [("value", Json::string("nan"))])
+  } else if value.is_pos_inf() {
+    tree_obj("Float", [("value", Json::string("inf"))])
+  } else if value.is_neg_inf() {
+    tree_obj("Float", [("value", Json::string("-inf"))])
+  } else {
+    tree_obj("Float", [("value", Json::number(value))])
+  }
+}
+
+///|
+fn string_node(value : String) -> Json {
+  tree_obj("String", [("value", Json::string(value))])
+}
+
+///|
+fn seq_node(items : Array[Json]) -> Json {
+  tree_obj("Seq", [("items", Json::array(items))])
+}
+
+///|
+fn map_node(items : Array[Json]) -> Json {
+  tree_obj("Map", [("items", Json::array(items))])
+}
+
+///|
+fn alias_node(name : String) -> Json {
+  tree_obj("Alias", [("name", Json::string(name))])
+}
+
+///|
+fn anchor_node(name : String, value : Json) -> Json {
+  tree_obj("Anchor", [("name", Json::string(name)), ("value", value)])
+}
+
+///|
+fn tagged_node(tag : String, value : Json) -> Json {
+  tree_obj("Tagged", [("tag", Json::string(tag)), ("value", value)])
+}
+
+///|
+fn wrap_props(node : Json, anchor : String?, tag : String?) -> Json {
+  let with_tag = match tag {
+    Some(t) if !t.is_empty() => tagged_node(t, node)
+    _ => node
+  }
+  match anchor {
+    Some(a) if !a.is_empty() => anchor_node(a, with_tag)
+    _ => with_tag
+  }
+}
+
+///|
+fn float_equal(a : Json, b : Json) -> Bool {
+  match (a, b) {
+    (String(sa), String(sb)) => sa == sb
+    (Number(fa, ..), Number(fb, ..)) => (fa - fb).abs() <= FLOAT_EPS
+    _ => false
+  }
+}
+
+///|
+fn compare_list(a_list : Array[Json], b_list : Array[Json]) -> Bool {
+  if a_list.length() != b_list.length() {
+    return false
+  }
+  for i in 0..<a_list.length() {
+    if !compare_tree(a_list[i], b_list[i]) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn compare_opt_list(a : Json?, b : Json?) -> Bool {
+  match (a, b) {
+    (None, None) => true
+    (Some(Array(la)), Some(Array(lb))) => compare_list(la, lb)
+    _ => false
+  }
+}
+
+///|
+fn compare_tree(a : Json, b : Json) -> Bool {
+  match (a, b) {
+    (Object(ma), Object(mb)) => {
+      let ta = ma.get("type")
+      let tb = mb.get("type")
+      if ta != tb {
+        return false
+      }
+      match ta {
+        Some(String("Float")) =>
+          float_equal(
+            ma.get("value").unwrap_or(Json::null()),
+            mb.get("value").unwrap_or(Json::null()),
+          )
+        Some(String("Null")) => true
+        Some(String("Bool"))
+        | Some(String("Int"))
+        | Some(String("String"))
+        | Some(String("Binary"))
+        | Some(String("Alias")) => a == b
+        Some(String("Anchor")) =>
+          ma.get("name") == mb.get("name") &&
+          compare_tree(
+            ma.get("value").unwrap_or(Json::null()),
+            mb.get("value").unwrap_or(Json::null()),
+          )
+        Some(String("Tagged")) =>
+          ma.get("tag") == mb.get("tag") &&
+          compare_tree(
+            ma.get("value").unwrap_or(Json::null()),
+            mb.get("value").unwrap_or(Json::null()),
+          )
+        Some(String("Seq")) | Some(String("Map")) =>
+          compare_opt_list(ma.get("items"), mb.get("items"))
+        _ => a == b
+      }
+    }
+    (Array(la), Array(lb)) => compare_list(la, lb)
+    _ => a == b
+  }
+}
+
+///|
+fn is_json_float_repr(repr : String?) -> Bool {
+  match repr {
+    Some(r) => r.contains(".") || r.contains("e") || r.contains("E")
+    None => true
+  }
+}
+
+///|
+fn compare_json_value(a : Json, b : Json) -> Bool {
+  match (a, b) {
+    (Null, Null) => true
+    (True, True) | (False, False) => true
+    (String(sa), String(sb)) => sa == sb
+    (Number(na, repr=ra), Number(nb, repr=rb)) => {
+      let fa = is_json_float_repr(ra)
+      let fb = is_json_float_repr(rb)
+      if fa != fb {
+        false
+      } else if fa {
+        (na - nb).abs() <= FLOAT_EPS
+      } else {
+        na == nb
+      }
+    }
+    (Array(la), Array(lb)) => {
+      if la.length() != lb.length() {
+        return false
+      }
+      for i in 0..<la.length() {
+        if !compare_json_value(la[i], lb[i]) {
+          return false
+        }
+      }
+      true
+    }
+    (Object(ma), Object(mb)) => {
+      if ma.length() != mb.length() {
+        return false
+      }
+      for k, va in ma {
+        match mb.get(k) {
+          Some(vb) => if !compare_json_value(va, vb) { return false }
+          None => return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+fn parse_signed_bigint(s : StringView, radix : Int32) -> @bigint.BigInt? {
+  let (sign, digits) = if s.has_prefix("-") {
+    (-1, s[1:])
+  } else if s.has_prefix("+") {
+    (1, s[1:])
+  } else {
+    (1, s)
+  }
+  if digits.is_empty() || digits.has_prefix("+") || digits.has_prefix("-") {
+    return None
+  }
+  let value = @string.parse_bigint(digits, radix~) catch { _ => return None }
+  Some(if sign < 0 { value * @bigint.BigInt::from_int(-1) } else { value })
+}
+
+///|
+fn parse_bigint_base(digits : StringView, radix : Int32, sign : Int32) -> Json? {
+  match parse_signed_bigint(digits, radix) {
+    None => None
+    Some(value) => {
+      let signed = if sign < 0 {
+        value * @bigint.BigInt::from_int(-1)
+      } else {
+        value
+      }
+      Some(int_node(signed.to_string()))
+    }
+  }
+}
+
+///|
+fn parse_scalar_value(raw : String) -> Json {
+  if raw.is_empty() {
+    return null_node()
+  }
+  let lowered = raw.to_lower()
+  if lowered == "null" || raw == "~" {
+    return null_node()
+  }
+  if lowered == "true" {
+    return bool_node(true)
+  }
+  if lowered == "false" {
+    return bool_node(false)
+  }
+  let normalized = raw.replace_all(old="_", new="")
+  let mut has_digit = false
+  for c in normalized {
+    if c.is_ascii_digit() {
+      has_digit = true
+      break
+    }
+  }
+  if !has_digit {
+    return string_node(raw)
+  }
+  let (sign, body) = if normalized.has_prefix("-") {
+    (-1, normalized[1:].to_owned())
+  } else if normalized.has_prefix("+") {
+    (1, normalized[1:].to_owned())
+  } else {
+    (1, normalized)
+  }
+  if body.has_prefix("0x") || body.has_prefix("0X") {
+    return parse_bigint_base(body[2:], 16, sign).unwrap_or(string_node(raw))
+  }
+  if body.has_prefix("0o") || body.has_prefix("0O") {
+    return parse_bigint_base(body[2:], 8, sign).unwrap_or(string_node(raw))
+  }
+  if body.has_prefix("0b") || body.has_prefix("0B") {
+    return parse_bigint_base(body[2:], 2, sign).unwrap_or(string_node(raw))
+  }
+  if normalized.contains(".") ||
+    normalized.contains("e") ||
+    normalized.contains("E") {
+    let f = @string.parse_double(normalized[:]) catch {
+      _ => return string_node(raw)
+    }
+    return float_node(f)
+  }
+  match parse_signed_bigint(normalized[:], 10) {
+    Some(v) => int_node(v.to_string())
+    None => string_node(raw)
+  }
+}
+
+///|
+fn parse_event_scalar(style : Char, raw : String) -> Json {
+  let value = unescape_event_value(raw)
+  if style == '\'' || style == '"' || style == '|' || style == '>' {
+    string_node(value)
+  } else {
+    parse_scalar_value(value)
+  }
+}
+
+///|
+fn split_whitespace(text : String) -> Array[String] {
+  let parts : Array[String] = []
+  let sb = StringBuilder()
+  let mut in_word = false
+  for c in text {
+    if c.is_whitespace() {
+      if in_word {
+        parts.push(sb.to_string())
+        sb.reset()
+        in_word = false
+      }
+    } else {
+      sb.write_char(c)
+      in_word = true
+    }
+  }
+  if in_word {
+    parts.push(sb.to_string())
+  }
+  parts
+}
+
+///|
+fn chars_slice_to_string(
+  chars : Array[Char],
+  start : Int32,
+  end : Int32,
+) -> String {
+  let sb = StringBuilder()
+  for i in start..<end {
+    sb.write_char(chars[i])
+  }
+  sb.to_string()
+}
+
+///|
+fn parse_event_line(raw_line : String) -> Event? {
+  let line = if raw_line.has_suffix("\r") {
+    raw_line[:raw_line.length() - 1].to_owned()
+  } else {
+    raw_line
+  }
+  if line.trim().is_empty() {
+    return None
+  }
+  let trimmed = line.trim_start().to_owned()
+  if trimmed.has_prefix("+") || trimmed.has_prefix("-") {
+    let parts = split_whitespace(trimmed)
+    let kind = parts[0]
+    let tokens : Array[String] = []
+    for i in 1..<parts.length() {
+      tokens.push(parts[i])
+    }
+    let ev_kind = kind[1:].to_owned()
+    if kind.has_prefix("+") {
+      return Some(Open(ev_kind, tokens))
+    } else {
+      return Some(Close(ev_kind))
+    }
+  }
+  if trimmed.has_prefix("=VAL") {
+    let rest = trimmed[4:].trim_start().to_owned()
+    let mut anchor : String? = None
+    let mut tag : String? = None
+    let mut style : Char = ':'
+    let mut value = ""
+    if !rest.is_empty() {
+      let chars = rest.iter().collect()
+      let n = chars.length()
+      let mut i = 0
+      while i < n {
+        while i < n && chars[i].is_whitespace() {
+          i += 1
+        }
+        if i >= n {
+          break
+        }
+        if i + 1 < n &&
+          (
+            (chars[i] == '[' && chars[i + 1] == ']') ||
+            (chars[i] == '{' && chars[i + 1] == '}')
+          ) {
+          i += 2
+          continue
+        }
+        if chars[i] == '&' {
+          i += 1
+          let start = i
+          while i < n && !chars[i].is_whitespace() {
+            i += 1
+          }
+          anchor = Some(chars_slice_to_string(chars, start, i))
+          continue
+        }
+        if chars[i] == '<' {
+          i += 1
+          let start = i
+          while i < n && chars[i] != '>' {
+            i += 1
+          }
+          tag = Some(chars_slice_to_string(chars, start, i))
+          if i < n && chars[i] == '>' {
+            i += 1
+          }
+          continue
+        }
+        if chars[i] == '!' {
+          let start = i
+          i += 1
+          while i < n && !chars[i].is_whitespace() {
+            i += 1
+          }
+          tag = Some(chars_slice_to_string(chars, start, i))
+          continue
+        }
+        style = chars[i]
+        value = chars_slice_to_string(chars, i + 1, n)
+        break
+      }
+    }
+    return Some(Scalar(anchor, tag, style, value))
+  }
+  if trimmed.has_prefix("=ALI") {
+    let rest = trimmed[4:].trim().to_owned()
+    if rest.has_prefix("*") {
+      return Some(Alias(rest[1:].to_owned()))
+    }
+  }
+  None
+}
+
+///|
+fn parse_props(tokens : Array[String]) -> (String?, String?) {
+  let mut anchor : String? = None
+  let mut tag : String? = None
+  for token in tokens {
+    if token == "[]" || token == "{}" {
+      continue
+    }
+    if token.has_prefix("&") {
+      anchor = Some(token[1:].to_owned())
+      continue
+    }
+    if token.has_prefix("<") && token.has_suffix(">") && token.length() >= 2 {
+      tag = Some(token[1:token.length() - 1].to_owned())
+      continue
+    }
+    if token.has_prefix("!") {
+      tag = Some(token)
+      continue
+    }
+  }
+  (anchor, tag)
+}
+
+///|
+async fn parse_event_file(path : String) -> Array[Json] {
+  let text = @fs.read_text(path)
+  let docs : Array[Json] = []
+  let stack : Array[Frame] = []
+  let mut current_doc : Json? = None
+  fn push_node(node : Json) -> Unit {
+    if stack.is_empty() {
+      current_doc = Some(node)
+      return
+    }
+    let frame = stack[stack.length() - 1]
+    if frame.is_seq {
+      frame.items.push(node)
+    } else {
+      match frame.pending {
+        None => frame.pending = Some(node)
+        Some(key) => {
+          frame.items.push(Json::array([key, node]))
+          frame.pending = None
+        }
+      }
+    }
+  }
+
+  for raw_line in text.split("\n") {
+    match parse_event_line(raw_line.to_owned()) {
+      None => continue
+      Some(Open(ev_kind, tokens)) =>
+        match ev_kind {
+          "STR" => continue
+          "DOC" => current_doc = None
+          "MAP" => {
+            let (anchor, tag) = parse_props(tokens)
+            stack.push({ is_seq: false, items: [], pending: None, anchor, tag, })
+          }
+          "SEQ" => {
+            let (anchor, tag) = parse_props(tokens)
+            stack.push({ is_seq: true, items: [], pending: None, anchor, tag, })
+          }
+          _ => ()
+        }
+      Some(Close(ev_kind)) =>
+        match ev_kind {
+          "STR" => continue
+          "DOC" => {
+            match current_doc {
+              Some(doc) => docs.push(doc)
+              None => ()
+            }
+            current_doc = None
+          }
+          "MAP" =>
+            match stack.pop() {
+              Some(frame) => {
+                let node = wrap_props(
+                  map_node(frame.items),
+                  frame.anchor,
+                  frame.tag,
+                )
+                push_node(node)
+              }
+              None => ()
+            }
+          "SEQ" =>
+            match stack.pop() {
+              Some(frame) => {
+                let node = wrap_props(
+                  seq_node(frame.items),
+                  frame.anchor,
+                  frame.tag,
+                )
+                push_node(node)
+              }
+              None => ()
+            }
+          _ => ()
+        }
+      Some(Scalar(anchor, tag, style, value)) => {
+        let node = wrap_props(parse_event_scalar(style, value), anchor, tag)
+        push_node(node)
+      }
+      Some(Alias(name)) => push_node(alias_node(name))
+    }
+  }
+  match current_doc {
+    Some(doc) => docs.push(doc)
+    None => ()
+  }
+  docs
+}
+
+///|
+fn is_all_digits(s : String) -> Bool {
+  !s.is_empty() && s.iter().all(c => c.is_ascii_digit())
+}
+
+///|
+async fn iter_tests(data_root : String) -> Array[String] {
+  let result : Array[String] = []
+  let entries = @fs.readdir(data_root, sort=true)
+  for entry in entries {
+    if entry == "name" || entry == "tags" {
+      continue
+    }
+    let path = join_path(data_root, entry)
+    if !is_dir(path) {
+      continue
+    }
+    let children = @fs.readdir(path, sort=true)
+    let subdirs : Array[String] = []
+    for child in children {
+      if is_all_digits(child) && is_dir(join_path(path, child)) {
+        subdirs.push(child)
+      }
+    }
+    if !subdirs.is_empty() {
+      for sub in subdirs {
+        result.push(join_path(path, sub))
+      }
+    } else {
+      result.push(path)
+    }
+  }
+  result
+}
+
+///|
+fn find_json_value_end(chars : Array[Char], start : Int32) -> Int32 raise {
+  let n = chars.length()
+  let first = chars[start]
+  if first == '"' {
+    let mut i = start + 1
+    while i < n {
+      let c = chars[i]
+      if c == '\\' {
+        i += 2
+      } else if c == '"' {
+        return i + 1
+      } else {
+        i += 1
+      }
+    }
+    fail("unterminated JSON string")
+  }
+  if first == '{' || first == '[' {
+    let mut depth = 0
+    let mut in_string = false
+    let mut i = start
+    while i < n {
+      let c = chars[i]
+      if in_string {
+        if c == '\\' {
+          i += 2
+          continue
+        }
+        if c == '"' {
+          in_string = false
+        }
+      } else if c == '"' {
+        in_string = true
+      } else if c == '{' || c == '[' {
+        depth += 1
+      } else if c == '}' || c == ']' {
+        depth -= 1
+        if depth == 0 {
+          return i + 1
+        }
+      }
+      i += 1
+    }
+    fail("unterminated JSON container")
+  }
+  let mut i = start
+  while i < n {
+    let c = chars[i]
+    if c.is_whitespace() ||
+      c == '{' ||
+      c == '}' ||
+      c == '[' ||
+      c == ']' ||
+      c == '"' ||
+      c == ',' ||
+      c == ':' {
+      break
+    }
+    i += 1
+  }
+  i
+}
+
+///|
+async fn load_json(path : String) -> Json {
+  let text = @fs.read_text(path)
+  let chars = text.iter().collect()
+  let n = chars.length()
+  let values : Array[Json] = []
+  let mut idx = 0
+  while idx < n {
+    while idx < n && chars[idx].is_whitespace() {
+      idx += 1
+    }
+    if idx >= n {
+      break
+    }
+    let end = find_json_value_end(chars, idx)
+    let slice = chars_slice_to_string(chars, idx, end)
+    let value = @json.parse(slice[:], preserve_number_repr=true)
+    values.push(value)
+    idx = end
+  }
+  if values.length() == 1 {
+    values[0]
+  } else {
+    Json::array(values)
+  }
+}
+
+///|
+fn main {
+  let repo_root = find_repo_root()
+  let data_root = join_path(repo_root, "yaml-test-suite-data")
+  if !is_dir(data_root) {
+    @stdio.stderr.text.write(
+      "missing yaml-test-suite-data; run the clone step first\n",
+    )
+    @env.exit(2)
+  }
+  let runner = find_runner(repo_root)
+  let mut total = 0
+  let failures : Array[(String, String)] = []
+  for test_dir in iter_tests(data_root) {
+    let in_path = join_path(test_dir, "in.yaml")
+    if !@fs.exists(in_path) {
+      continue
+    }
+    let payload = @fs.read_binary(in_path)
+    let error_expected = @fs.exists(join_path(test_dir, "error"))
+    let event_path = join_path(test_dir, "test.event")
+    let json_path = join_path(test_dir, "in.json")
+    total += 1
+    if error_expected {
+      let (code, _) = run_cli(repo_root, runner, "tree", payload)
+      if code == 0 {
+        failures.push((test_dir, "expected error, got success"))
+      }
+      continue
+    }
+    if @fs.exists(event_path) {
+      let expected_tree = Json::array(parse_event_file(event_path))
+      let (code, stdout) = run_cli(repo_root, runner, "tree", payload)
+      if code != 0 {
+        failures.push((test_dir, "tree parse failed"))
+      } else {
+        let actual_tree = @json.parse(stdout[:], preserve_number_repr=true)
+        if !compare_tree(actual_tree, expected_tree) {
+          failures.push((test_dir, "tree mismatch"))
+        }
+      }
+    }
+    if @fs.exists(json_path) {
+      let expected_json = load_json(json_path)
+      let (code, stdout) = run_cli(repo_root, runner, "json", payload)
+      if code != 0 {
+        failures.push((test_dir, "json parse failed"))
+      } else {
+        let actual_json = @json.parse(stdout[:], preserve_number_repr=true)
+        if !compare_json_value(actual_json, expected_json) {
+          failures.push((test_dir, "json mismatch"))
+        }
+      }
+    }
+  }
+  println("yaml-test-suite: \{total} tests, \{failures.length()} failed")
+  let limit = if failures.length() < 20 { failures.length() } else { 20 }
+  for i in 0..<limit {
+    let (entry, reason) = failures[i]
+    println("- \{entry}: \{reason}")
+  }
+  if !failures.is_empty() {
+    @env.exit(1)
+  }
+}
